@@ -1,0 +1,45 @@
+{
+  "final_acc": 0.6897003123106498,
+  "final_f1": 0.6348759173683808,
+  "history": {
+    "rounds": [
+      10,
+      20,
+      30
+    ],
+    "accuracy": [
+      0.6589091642944994,
+      0.6639438911978128,
+      0.6897003123106498
+    ],
+    "f1": [
+      0.5644678178071953,
+      0.5826413623163319,
+      0.6348759173683808
+    ],
+    "loss": [
+      0.3593348668632082,
+      0.404662648682902,
+      0.3947442659595748
+    ],
+    "migration_count": [
+      20,
+      40,
+      50
+    ]
+  },
+  "tree_stats": {
+    "total_nodes": 40,
+    "num_leaves": 27,
+    "max_depth": 4,
+    "branch_factor": 3,
+    "clients_per_leaf_avg": 1.8518518518518519
+  },
+  "ctme_stats": {
+    "trigger_count": 6,
+    "fusion_count": 510,
+    "fusion_rate": 85.0,
+    "interval": 5,
+    "similarity_threshold": 0.8
+  }
+}

@@ -1,0 +1,6 @@
+Algorithm,Final Accuracy,Final F1,Best Accuracy,Best F1,Convergence Round,Communication Cost (GB)
+CNN2D,0.9520,0.0000,0.9520,0.0000,30,0.00
+FL,0.9485,0.9423,0.9548,0.9506,-1,2.93
+SL,0.9508,0.9486,0.9508,0.9486,-1,74.71
+HFL,0.9505,0.9442,0.9523,0.9465,-1,5.86
+ST-SL,0.9501,0.9444,0.9501,0.9444,-1,7.03

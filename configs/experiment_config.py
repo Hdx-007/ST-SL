@@ -1,0 +1,65 @@
+"""
+实验配置基类
+"""
+import torch
+
+
+class ExperimentConfig:
+    """实验配置类"""
+    
+    # 设备配置
+    DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    
+    # 实验规模
+    NUM_CLIENTS = 50
+    NUM_ROUNDS = 100
+    LOCAL_EPOCHS = 5
+    
+    # 学习参数
+    LEARNING_RATE = 0.01
+    BATCH_SIZE = 32
+    MOMENTUM = 0.9
+    WEIGHT_DECAY = 1e-4
+    
+    # 模型参数
+    INPUT_CHANNELS = 1
+    NUM_CLASSES = 2  # 二分类: 占用/空闲
+    
+    # 数据参数
+    INPUT_HEIGHT = 24
+    INPUT_WIDTH = 10
+    
+    # ST-SL特定参数
+    TREE_BRANCH_FACTOR = 3
+    TREE_DEPTH = 4
+    CTME_INTERVAL = 5
+    SIMILARITY_THRESHOLD = 0.8
+    FUSION_RATIO = 0.5
+    
+    # HFL参数
+    NUM_EDGE_SERVERS = 5
+    
+    # 随机种子
+    RANDOM_SEED = 42
+    
+    # 评估参数
+    EVAL_INTERVAL = 1
+    
+    @classmethod
+    def to_dict(cls):
+        """转换为字典"""
+        return {
+            'device': str(cls.DEVICE),
+            'num_clients': cls.NUM_CLIENTS,
+            'num_rounds': cls.NUM_ROUNDS,
+            'local_epochs': cls.LOCAL_EPOCHS,
+            'learning_rate': cls.LEARNING_RATE,
+            'batch_size': cls.BATCH_SIZE,
+            'input_height': cls.INPUT_HEIGHT,
+            'input_width': cls.INPUT_WIDTH,
+            'num_classes': cls.NUM_CLASSES,
+            'tree_branch_factor': cls.TREE_BRANCH_FACTOR,
+            'tree_depth': cls.TREE_DEPTH,
+            'ctme_interval': cls.CTME_INTERVAL,
+            'similarity_threshold': cls.SIMILARITY_THRESHOLD,
+        }
