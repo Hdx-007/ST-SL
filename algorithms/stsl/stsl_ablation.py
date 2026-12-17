@@ -49,6 +49,7 @@ class STSLWithoutDynamicTree(BaseAlgorithm):
             fusion_ratio=fusion_ratio,
             device=device
         )
+        self.enable_ctme = True
         
         # 客户端模型
         self.client_models: Dict[int, torch.nn.Module] = {}
@@ -307,6 +308,9 @@ class STSLWithoutCTME(BaseAlgorithm):
         )
         self.tree_aggregator = DynamicTreeAggregator(self.tree, device=device)
         
+        # 明确关闭CTME
+        self.enable_ctme = False
+        
         # 客户端模型
         self.client_models: Dict[int, torch.nn.Module] = {}
         self.migration_count = 0
@@ -314,6 +318,7 @@ class STSLWithoutCTME(BaseAlgorithm):
     def initialize(self, client_ids: List[int]):
         """初始化"""
         self.tree.build_tree()
+        self.tree.configure_communities(self.community_a, self.community_b)
         for client_id in client_ids:
             self.client_models[client_id] = self.model_class(**self.model_config).to(self.device)
     
@@ -490,6 +495,12 @@ class STSLWithoutCTME(BaseAlgorithm):
             client_weights = {cid: 1.0 for cid in client_models.keys()}
         self.tree_aggregator.aggregate_upward(client_models, client_weights)
 
+    def distribute(self):
+        """把根节点模型自顶向下分发给所有客户端（与主实验 ST-SL 保持一致）"""
+        return self.tree_aggregator.distribute_downward(
+            self.model_class, self.model_config
+        )
+
 
 class STSLWithoutMigrationHandling(BaseAlgorithm):
     """
@@ -537,6 +548,7 @@ class STSLWithoutMigrationHandling(BaseAlgorithm):
             fusion_ratio=fusion_ratio,
             device=device
         )
+        self.enable_ctme = True
         
         # 客户端模型
         self.client_models: Dict[int, torch.nn.Module] = {}
@@ -545,6 +557,7 @@ class STSLWithoutMigrationHandling(BaseAlgorithm):
     def initialize(self, client_ids: List[int]):
         """初始化"""
         self.tree.build_tree()
+        self.tree.configure_communities(self.community_a, self.community_b)
         for client_id in client_ids:
             self.client_models[client_id] = self.model_class(**self.model_config).to(self.device)
     
@@ -622,7 +635,7 @@ class STSLWithoutMigrationHandling(BaseAlgorithm):
         client_losses = {}
         client_weights = {}
         
-        for client_id in tqdm(active_clients, desc=f"Round {self.round} - ST-SL w/o Migration"):
+        for client_id in tqdm(active_clients, desc=f"Round {self.round} - ST-SL w/o Migration Handling"):
             train_loader = data_loader.get_client_train_loader(client_id)
             data_size = len(train_loader.dataset)
             client_weights[client_id] = data_size
@@ -724,6 +737,12 @@ class STSLWithoutMigrationHandling(BaseAlgorithm):
         if client_weights is None:
             client_weights = {cid: 1.0 for cid in client_models.keys()}
         self.tree_aggregator.aggregate_upward(client_models, client_weights)
+
+    def distribute(self):
+        """把根节点模型自顶向下分发给所有客户端（与主实验 ST-SL 保持一致）"""
+        return self.tree_aggregator.distribute_downward(
+            self.model_class, self.model_config
+        )
 
 
 class STSLWithoutBoth(BaseAlgorithm):

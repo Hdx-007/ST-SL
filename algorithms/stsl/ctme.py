@@ -232,7 +232,8 @@ class CTMEMechanism:
         return {
             'trigger_count': self.trigger_count,
             'fusion_count': self.fusion_count,
-            'fusion_rate': self.fusion_count / max(self.trigger_count, 1),
+            # 每次触发时的平均融合次数（客户端融合 + 跨层融合），不是比率
+            'avg_fusions_per_trigger': self.fusion_count / max(self.trigger_count, 1),
             'interval': self.interval,
             'similarity_threshold': self.similarity_threshold,
         }

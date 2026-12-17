@@ -1,77 +1,74 @@
 """
-ST-SL消融实验 (Ablation Study) - 基于DARPA SC2数据集
-配置完全对齐 Section 3.3.1 (ST-SL Acc=0.8056)
+Section 3.3.1 消融实验（DARPA SC2）
 
-消融变体:
-1. ST-SL (完整) - 动态树 + CTME + 迁移处理 - 基准
-2. ST-SL w/o CTME - 只有动态树，无CTME - 验证CTME的贡献
-3. ST-SL w/o Dynamic Tree - 只有CTME，无动态树 - 验证动态树的贡献
-4. ST-SL w/o Migration Handling - 动态树 + CTME，但不处理迁移 - 验证迁移处理的贡献
-
-配置（与Section 3.3.1完全一致）:
-- local_epochs=2
-- num_migrations=2 (每方向)
-- migration_interval=2
-- 不重复迁移同一客户端
-- SC2特征交换迁移
-- eval_interval=10
+团队定稿口径：
+- 每个 client 训练集按时间切最后 20% 作 validation；test 只在最终评估一次
+- 每两轮、每方向 1 个 client 迁移
+- F1>=0.5 连续 5 轮且方差<0.01 则提前停止，最多 30 轮
+- 每个变体使用独立数据快照（--legacy_behavior 可恢复旧的共享 loader 行为）
 """
-import argparse
 import os
-import sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import copy
+import random
+import argparse
 
-import torch
 import numpy as np
+import torch
+from tqdm import tqdm
 import pandas as pd
 import matplotlib.pyplot as plt
-import random
-import copy
-from tqdm import tqdm
 
 from data.sc2_data_loader import SC2FederatedDataLoader
-from models.cnn2d import CNN2DSmall
 from algorithms.stsl.stsl_algorithm import STSLAlgorithm
 from algorithms.stsl.stsl_ablation import (
-    STSLWithoutDynamicTree,
     STSLWithoutCTME,
-    STSLWithoutMigrationHandling
+    STSLWithoutDynamicTree,
+    STSLWithoutMigrationHandling,
 )
+from models.cnn2d import CNN2D, CNN2DSmall
+
+VARIANT_NAMES = [
+    'ST-SL (Full)',
+    'ST-SL w/o CTME',
+    'ST-SL w/o Tree',
+    'ST-SL w/o Migration Handling',
+]
 
 
-def run_variant_with_sc2_migration(algo, data_loader, num_rounds, migration_interval, num_migrations, variant_name=None):
-    """
-    统一的SC2迁移训练循环（与Section 3.3.1的_run_stsl_with_sc2_migration完全一致）
-    
-    所有变体使用相同的训练逻辑，区别仅在于:
-    - ST-SL (Full): CTME + 动态树聚合 + 迁移处理（排除迁移客户端）
-    - w/o CTME: 跳过CTME步骤
-    - w/o Tree: 使用简单平均替代动态树聚合
-    - w/o Migration: 不排除迁移客户端（所有客户端都参与）
-    """
+def run_variant_with_sc2_migration(algo, data_loader, num_rounds, migration_interval,
+                                   num_migrations, variant_name=None, eval_interval=1):
+    """统一的 SC2 训练循环；所有变体只通过组件开关区分。"""
     client_ids = data_loader.get_client_ids()
     algo.initialize(client_ids)
-    
+
     history = {'rounds': [], 'accuracy': [], 'f1': [], 'loss': [], 'migration_count': []}
-    migrated_clients_set = set()  # 全局记录，不重复迁移
-    
-    is_full = isinstance(algo, STSLAlgorithm)
-    is_no_ctme = isinstance(algo, STSLWithoutCTME)
+    migrated_clients_set = set()
+
     is_no_tree = isinstance(algo, STSLWithoutDynamicTree)
     is_no_migration = isinstance(algo, STSLWithoutMigrationHandling)
-    
+
     if variant_name is None:
-        variant_name = 'ST-SL' if is_full else ('w/o CTME' if is_no_ctme else ('w/o Tree' if is_no_tree else 'w/o Migration'))
-    
+        variant_name = type(algo).__name__
+
+    ctme_enabled = bool(getattr(algo, 'enable_ctme', False))
+    ctme_interval = getattr(getattr(algo, 'ctme', None), 'interval', None)
+    print(f"[{variant_name}] CTME enabled={ctme_enabled}, interval={ctme_interval}, "
+          f"migration={'off' if is_no_migration else 'handled'}")
+
+    val_view = data_loader.validation_view()
+
     for round_idx in range(1, num_rounds + 1):
-        # 迁移模拟
+        algo.round += 1
+
+        # 迁移：每两轮、每方向 1 个 client
         if round_idx % migration_interval == 0:
             algo.migrated_clients.clear()
-            
-            # A -> B
-            available_a = [cid for cid in algo.community_a
-                          if algo.client_community.get(cid) == 'A' and cid not in migrated_clients_set]
             migrants_a = []
+            migrants_b = []
+
+            available_a = [cid for cid in algo.community_a
+                           if algo.client_community.get(cid) == 'A'
+                           and cid not in migrated_clients_set]
             if available_a:
                 migrants_a = random.sample(available_a, min(num_migrations, len(available_a)))
                 for cid in migrants_a:
@@ -80,18 +77,14 @@ def run_variant_with_sc2_migration(algo, data_loader, num_rounds, migration_inte
                     algo.community_b.append(cid)
                     algo.migrated_clients.add(cid)
                     algo.migration_count += 1
-                    # SC2特征交换
                     data_loader.simulate_migration(cid)
                     migrated_clients_set.add(cid)
-                    
-                    # 动态树标记（仅Full和w/o CTME和w/o Migration）
                     if not is_no_tree:
-                        algo.tree.client_types[cid] = algo.tree.NODE_TYPE_MIGRANT
-            
-            # B -> A
+                        algo.tree.remount_client(cid, 'B')
+
             available_b = [cid for cid in range(25, 50)
-                          if algo.client_community.get(cid) == 'B' and cid not in migrated_clients_set]
-            migrants_b = []
+                           if algo.client_community.get(cid) == 'B'
+                           and cid not in migrated_clients_set]
             if available_b:
                 migrants_b = random.sample(available_b, min(num_migrations, len(available_b)))
                 for cid in migrants_b:
@@ -100,95 +93,115 @@ def run_variant_with_sc2_migration(algo, data_loader, num_rounds, migration_inte
                     algo.community_a.append(cid)
                     algo.migrated_clients.add(cid)
                     algo.migration_count += 1
-                    # SC2特征交换
                     data_loader.simulate_migration(cid)
                     migrated_clients_set.add(cid)
-                    
                     if not is_no_tree:
-                        algo.tree.client_types[cid] = algo.tree.NODE_TYPE_MIGRANT
-            
+                        algo.tree.remount_client(cid, 'A')
+
             if migrants_a or migrants_b:
-                print(f"  Migration round {round_idx}: {len(migrants_a)} A->B, {len(migrants_b)} B->A")
-        
-        # 选择活跃客户端
+                print(f"  Migration round {round_idx}: "
+                      f"{len(migrants_a)} A->B, {len(migrants_b)} B->A")
+
+        # 迁移处理开关：w/o Migration Handling 时迁移事件照常发生，但不排除迁移 client
         if is_no_migration:
-            # w/o Migration: 所有客户端都参与，包括迁移的
             active_clients = client_ids
         else:
-            # 其他变体: 排除当轮迁移的客户端
             active_clients = [cid for cid in client_ids if cid not in algo.migrated_clients]
-        
+
         # 本地训练
         client_model_states = {}
         client_losses = {}
         client_weights = {}
-        
+
         for client_id in tqdm(active_clients, desc=f"Round {round_idx} - {variant_name}"):
             train_loader = data_loader.get_client_train_loader(client_id)
-            data_size = len(train_loader.dataset)
-            client_weights[client_id] = data_size
-            
+            client_weights[client_id] = len(train_loader.dataset)
             model = algo.client_models[client_id]
             model, loss = algo.local_train(client_id, train_loader, model)
             client_losses[client_id] = loss
             client_model_states[client_id] = copy.deepcopy(model.state_dict())
-        
-        # === 聚合逻辑（各变体不同） ===
-        
+
+        # CTME：统一按开关执行
+        if ctme_enabled and algo.ctme.should_trigger(algo.round):
+            tree_arg = None if is_no_tree else algo.tree
+            client_model_states = algo.ctme.execute_ctme(client_model_states, tree_arg)
+
+        # 聚合
         if is_no_tree:
-            # w/o Tree: 简单加权平均 + CTME
-            if algo.ctme.should_trigger(round_idx):
-                client_model_states = algo.ctme.execute_ctme(client_model_states, tree_structure=None)
             aggregated_state = algo.simple_aggregate(client_model_states, client_weights)
             algo.distribute_to_clients(aggregated_state)
         else:
-            # Full / w/o CTME / w/o Migration: 动态树聚合
-            # CTME（Full / w/o Migration 保留；w/o CTME 跳过）
-            if is_full or is_no_migration:
-                if algo.ctme.should_trigger(round_idx):
-                    client_model_states = algo.ctme.execute_ctme(client_model_states, algo.tree)
-            # w/o CTME: 跳过CTME
-            
-            # 动态树聚合：对齐主实验，使用 algo.aggregate() 和 algo.distribute()
             algo.aggregate(client_model_states, client_weights)
-            
-            # 保存Community聚合模型
+
+            # 保存 Community 聚合模型（迁移重建用）
             if algo.tree.root.model_state is not None:
                 for community_name, community_ids in [('A', algo.community_a), ('B', algo.community_b)]:
                     comm_states = [client_model_states[cid] for cid in community_ids
-                                  if cid in client_model_states]
+                                   if cid in client_model_states]
                     if comm_states:
                         comm_weights = [client_weights.get(cid, 1.0) for cid in community_ids
-                                       if cid in client_model_states]
-                        algo.community_models[community_name] = algo.tree_aggregator._weighted_average(
-                            comm_states, comm_weights)
-            
-            # 分发模型
-            new_client_models = algo.distribute()
-            algo.client_models = new_client_models
-        
-        # 评估
-        metrics = algo._evaluate_clients(data_loader, client_ids)
-        metrics['avg_local_loss'] = sum(client_losses.values()) / len(client_losses)
+                                        if cid in client_model_states]
+                        algo.community_models[community_name] = (
+                            algo.tree_aggregator._weighted_average(comm_states, comm_weights)
+                        )
+
+            algo.client_models = algo.distribute()
+
+        # 训练期评估：validation
+        metrics = algo._evaluate_clients(val_view, client_ids)
+        metrics['avg_local_loss'] = sum(client_losses.values()) / max(len(client_losses), 1)
         metrics['migration_count'] = algo.migration_count
-        
-        if round_idx % 10 == 0:
+
+        if round_idx % eval_interval == 0 or round_idx == num_rounds:
             history['rounds'].append(round_idx)
             history['accuracy'].append(metrics['global_accuracy'])
             history['f1'].append(metrics['global_f1'])
             history['loss'].append(metrics['avg_local_loss'])
             history['migration_count'].append(metrics['migration_count'])
-            
-            print(f"Round {round_idx}: Acc={metrics['global_accuracy']:.4f}, "
+
+            print(f"Round {round_idx}: Val Acc={metrics['global_accuracy']:.4f}, "
                   f"F1={metrics['global_f1']:.4f}, Loss={metrics['avg_local_loss']:.4f}, "
                   f"Migrations={metrics['migration_count']}")
-    
-    return history
+
+        if algo.check_convergence(metrics['global_f1'], round_idx):
+            print(f"[{variant_name}] Converged at round {round_idx} "
+                  f"(F1={metrics['global_f1']:.4f})")
+            break
+
+    # test 只在训练结束后评估一次
+    test_metrics = algo.evaluate_final(data_loader)
+
+    summary = {
+        'final_acc': test_metrics['global_accuracy'],
+        'final_f1': test_metrics['global_f1'],
+        'best_val_acc': max(history['accuracy']) if history['accuracy'] else 0.0,
+        'best_val_f1': max(history['f1']) if history['f1'] else 0.0,
+        'final_val_acc': history['accuracy'][-1] if history['accuracy'] else 0.0,
+        'convergence_round': algo.convergence_round,
+        'rounds_run': history['rounds'][-1] if history['rounds'] else 0,
+        'migration_count': algo.migration_count,
+    }
+    if hasattr(algo, 'ctme'):
+        stats = algo.ctme.get_stats()
+        summary['ctme_stats'] = stats
+        print(f"[{variant_name}] CTME triggers={stats['trigger_count']}, "
+              f"fusions={stats['fusion_count']}, "
+              f"avg_fusions_per_trigger={stats['avg_fusions_per_trigger']:.2f}")
+    if hasattr(algo, 'get_tree_stats'):
+        summary['tree_stats'] = algo.get_tree_stats()
+
+    print(f"[{variant_name}] Test Acc={summary['final_acc']:.4f}, "
+          f"F1={summary['final_f1']:.4f}, "
+          f"Best Val Acc={summary['best_val_acc']:.4f}, "
+          f"Converged={summary['convergence_round']}")
+    return history, summary
 
 
 def run_ablation_experiment(num_rounds=30, device='cuda', seed=42,
-                            sc2_data_path=None):
-    """运行ST-SL消融实验（配置对齐Section 3.3.1）"""
+                            sc2_data_path=None, legacy_behavior=False,
+                            max_batches=None, eval_interval=1,
+                            val_ratio=0.2, model_name='CNN2DSmall'):
+    """运行 ST-SL 消融实验（配置对齐 Section 3.3.1）。"""
     torch.manual_seed(seed)
     np.random.seed(seed)
     random.seed(seed)
@@ -197,30 +210,31 @@ def run_ablation_experiment(num_rounds=30, device='cuda', seed=42,
         torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
-    
+
     print("=" * 70)
     print("ST-SL Ablation Study on DARPA SC2 Dataset")
-    print("Config aligned with Section 3.3.1 (ST-SL Acc=0.8056)")
     print("=" * 70)
     print(f"Device: {device}")
     print(f"Rounds: {num_rounds}")
     print(f"Seed: {seed}")
     print(f"local_epochs: 2")
-    print(f"num_migrations: 2 (per direction)")
+    print(f"num_migrations: 1 (per direction, every 2 rounds)")
     print(f"migration_interval: 2")
-    print(f"eval_interval: 10")
+    print(f"eval_interval: {eval_interval}")
+    print(f"val_ratio: {val_ratio}")
+    print(f"model: {model_name}")
+    print(f"max_batches_per_client: {max_batches}")
+    print(f"legacy_behavior: {legacy_behavior}")
     print("=" * 70)
-    
-    if not os.path.exists(sc2_data_path):
+
+    if not sc2_data_path or not os.path.exists(sc2_data_path):
         print(f"\nError: SC2 data file not found at {sc2_data_path}")
         return None
-    
-    # 数据配置
+
     time_window = 60
     num_clients = 50
     batch_size = 32
-    
-    # 加载SC2数据
+
     print("\n[1/5] Loading DARPA SC2 dataset...")
     data_loader = SC2FederatedDataLoader(
         data_path=sc2_data_path,
@@ -229,309 +243,283 @@ def run_ablation_experiment(num_rounds=30, device='cuda', seed=42,
         batch_size=batch_size,
         min_frames=10000,
         train_ratio=0.8,
+        val_ratio=val_ratio,
+        legacy_migration=legacy_behavior,
     )
-    
+
     client_community = data_loader.get_all_client_communities()
     comm_a_count = sum(1 for v in client_community.values() if v == 'A')
     comm_b_count = sum(1 for v in client_community.values() if v == 'B')
     print(f"SC2 data loaded: {num_clients} clients (A: {comm_a_count}, B: {comm_b_count})")
-    
-    # 模型配置
+
     model_config = {
         'input_channels': 1,
         'num_classes': 2,
         'input_height': time_window,
         'input_width': 20,
-        'dropout': 0.3
+        'dropout': 0.3,
     }
-    
-    # 迁移配置（与Section 3.3.1一致）
+    model_class = CNN2D if model_name == 'CNN2D' else CNN2DSmall
+
     migration_interval = 2
-    num_migrations = 2  # 每方向2个
-    
-    # 存储结果
+    num_migrations = 1
+
+    def fresh_loader():
+        """每个变体独立数据快照；legacy 模式退回共享 loader。"""
+        return data_loader if legacy_behavior else data_loader.clone()
+
+    def prepare_algo(algo):
+        algo.max_batches_per_client = max_batches
+        algo.eval_interval = eval_interval
+        return algo
+
     results = {}
-    
-    # 1. 完整ST-SL
+
     print("\n[2/5] Running ST-SL (Full)...")
-    stsl_full = STSLAlgorithm(
-        model_class=CNN2DSmall,
+    stsl_full = prepare_algo(STSLAlgorithm(
+        model_class=model_class,
         model_config=model_config,
         device=device,
         learning_rate=0.01,
-        local_epochs=2,  # 对齐Section 3.3.1
+        local_epochs=2,
         num_clients=num_clients,
         branch_factor=3,
         tree_depth=4,
         ctme_interval=5,
         similarity_threshold=0.8,
         fusion_ratio=0.5,
-        enable_ctme=False  # Section 3.3.1为跨区域实验，不启用CTME
+        enable_ctme=True,
+    ))
+    history_full, summary_full = run_variant_with_sc2_migration(
+        stsl_full, fresh_loader(), num_rounds, migration_interval, num_migrations,
+        variant_name='ST-SL (Full)', eval_interval=eval_interval,
     )
-    
-    history_full = run_variant_with_sc2_migration(
-        stsl_full, data_loader, num_rounds, migration_interval, num_migrations
-    )
-    
-    results['ST-SL (Full)'] = {
-        'history': history_full,
-        'final_acc': history_full['accuracy'][-1],
-        'final_f1': history_full['f1'][-1],
-        'tree_stats': stsl_full.get_tree_stats(),
-        'ctme_stats': stsl_full.get_ctme_stats()
-    }
-    print(f"\nST-SL (Full) - Final Acc: {results['ST-SL (Full)']['final_acc']:.4f}, "
-          f"F1: {results['ST-SL (Full)']['final_f1']:.4f}")
-    
-    # 2. ST-SL w/o CTME
+    results['ST-SL (Full)'] = {'history': history_full, **summary_full}
+
     print("\n[3/5] Running ST-SL w/o CTME...")
-    stsl_no_ctme = STSLWithoutCTME(
-        model_class=CNN2DSmall,
+    stsl_no_ctme = prepare_algo(STSLWithoutCTME(
+        model_class=model_class,
         model_config=model_config,
         device=device,
         learning_rate=0.01,
-        local_epochs=2,  # 对齐
+        local_epochs=2,
         num_clients=num_clients,
         branch_factor=3,
-        tree_depth=4
+        tree_depth=4,
+    ))
+    history_no_ctme, summary_no_ctme = run_variant_with_sc2_migration(
+        stsl_no_ctme, fresh_loader(), num_rounds, migration_interval, num_migrations,
+        variant_name='ST-SL w/o CTME', eval_interval=eval_interval,
     )
-    
-    history_no_ctme = run_variant_with_sc2_migration(
-        stsl_no_ctme, data_loader, num_rounds, migration_interval, num_migrations
-    )
-    
-    results['ST-SL w/o CTME'] = {
-        'history': history_no_ctme,
-        'final_acc': history_no_ctme['accuracy'][-1],
-        'final_f1': history_no_ctme['f1'][-1],
-        'tree_stats': stsl_no_ctme.get_tree_stats()
-    }
-    print(f"\nST-SL w/o CTME - Final Acc: {results['ST-SL w/o CTME']['final_acc']:.4f}, "
-          f"F1: {results['ST-SL w/o CTME']['final_f1']:.4f}")
-    
-    # 3. ST-SL w/o Dynamic Tree
+    results['ST-SL w/o CTME'] = {'history': history_no_ctme, **summary_no_ctme}
+
     print("\n[4/5] Running ST-SL w/o Dynamic Tree...")
-    stsl_no_tree = STSLWithoutDynamicTree(
-        model_class=CNN2DSmall,
+    stsl_no_tree = prepare_algo(STSLWithoutDynamicTree(
+        model_class=model_class,
         model_config=model_config,
         device=device,
         learning_rate=0.01,
-        local_epochs=2,  # 对齐
+        local_epochs=2,
         num_clients=num_clients,
         ctme_interval=5,
         similarity_threshold=0.8,
-        fusion_ratio=0.5
+        fusion_ratio=0.5,
+    ))
+    history_no_tree, summary_no_tree = run_variant_with_sc2_migration(
+        stsl_no_tree, fresh_loader(), num_rounds, migration_interval, num_migrations,
+        variant_name='ST-SL w/o Tree', eval_interval=eval_interval,
     )
-    
-    history_no_tree = run_variant_with_sc2_migration(
-        stsl_no_tree, data_loader, num_rounds, migration_interval, num_migrations
-    )
-    
-    results['ST-SL w/o Tree'] = {
-        'history': history_no_tree,
-        'final_acc': history_no_tree['accuracy'][-1],
-        'final_f1': history_no_tree['f1'][-1],
-        'ctme_stats': stsl_no_tree.get_ctme_stats()
-    }
-    print(f"\nST-SL w/o Tree - Final Acc: {results['ST-SL w/o Tree']['final_acc']:.4f}, "
-          f"F1: {results['ST-SL w/o Tree']['final_f1']:.4f}")
-    
-    # 4. ST-SL w/o Migration Handling
+    results['ST-SL w/o Tree'] = {'history': history_no_tree, **summary_no_tree}
+
     print("\n[5/5] Running ST-SL w/o Migration Handling...")
-    stsl_no_migration = STSLWithoutMigrationHandling(
-        model_class=CNN2DSmall,
+    stsl_no_migration = prepare_algo(STSLWithoutMigrationHandling(
+        model_class=model_class,
         model_config=model_config,
         device=device,
         learning_rate=0.01,
-        local_epochs=2,  # 对齐
+        local_epochs=2,
         num_clients=num_clients,
         branch_factor=3,
         tree_depth=4,
         ctme_interval=5,
         similarity_threshold=0.8,
-        fusion_ratio=0.5
+        fusion_ratio=0.5,
+    ))
+    history_no_migration, summary_no_migration = run_variant_with_sc2_migration(
+        stsl_no_migration, fresh_loader(), num_rounds, migration_interval, num_migrations,
+        variant_name='ST-SL w/o Migration Handling', eval_interval=eval_interval,
     )
-    
-    history_no_migration = run_variant_with_sc2_migration(
-        stsl_no_migration, data_loader, num_rounds, migration_interval, num_migrations
-    )
-    
-    results['ST-SL w/o Migration'] = {
-        'history': history_no_migration,
-        'final_acc': history_no_migration['accuracy'][-1],
-        'final_f1': history_no_migration['f1'][-1],
-        'tree_stats': stsl_no_migration.get_tree_stats(),
-        'ctme_stats': stsl_no_migration.get_ctme_stats()
+    results['ST-SL w/o Migration Handling'] = {
+        'history': history_no_migration, **summary_no_migration
     }
-    print(f"\nST-SL w/o Migration - Final Acc: {results['ST-SL w/o Migration']['final_acc']:.4f}, "
-          f"F1: {results['ST-SL w/o Migration']['final_f1']:.4f}")
-    
+
+    print("\n" + "=" * 70)
+    print("Ablation summary (report test, selection on validation)")
+    print("=" * 70)
+    for name in VARIANT_NAMES:
+        item = results[name]
+        print(f"{name:32s} Test Acc={item['final_acc']:.4f}  F1={item['final_f1']:.4f}  "
+              f"Best Val Acc={item['best_val_acc']:.4f}  "
+              f"Converged={item['convergence_round']}")
+
     return results
 
 
 def analyze_ablation_results(results):
-    """分析消融实验结果"""
+    """分析消融实验结果（test 为报告值，validation 为选择值）。"""
     print("\n" + "=" * 70)
     print("Ablation Study Results Analysis")
     print("=" * 70)
-    
+
     baseline_acc = results['ST-SL (Full)']['final_acc']
     baseline_f1 = results['ST-SL (Full)']['final_f1']
-    
-    print(f"\nBaseline (ST-SL Full): Acc={baseline_acc:.4f}, F1={baseline_f1:.4f}")
+
+    print(f"\nBaseline (ST-SL Full): Test Acc={baseline_acc:.4f}, F1={baseline_f1:.4f}")
     print("-" * 70)
-    
-    variants = ['ST-SL w/o CTME', 'ST-SL w/o Tree', 'ST-SL w/o Migration']
-    
+
+    variants = ['ST-SL w/o CTME', 'ST-SL w/o Tree', 'ST-SL w/o Migration Handling']
+
     for variant in variants:
         acc = results[variant]['final_acc']
         f1 = results[variant]['final_f1']
-        acc_drop = baseline_acc - acc
-        f1_drop = baseline_f1 - f1
-        
         print(f"\n{variant}:")
-        print(f"  Final Acc: {acc:.4f} (Δ = {acc_drop:+.4f})")
-        print(f"  Final F1:  {f1:.4f} (Δ = {f1_drop:+.4f})")
-    
-    print("\n" + "=" * 70)
-    print("Component Contribution Analysis")
-    print("=" * 70)
-    
-    ctme_contribution_acc = baseline_acc - results['ST-SL w/o CTME']['final_acc']
-    ctme_contribution_f1 = baseline_f1 - results['ST-SL w/o CTME']['final_f1']
-    
-    tree_contribution_acc = baseline_acc - results['ST-SL w/o Tree']['final_acc']
-    tree_contribution_f1 = baseline_f1 - results['ST-SL w/o Tree']['final_f1']
-    
-    migration_contribution_acc = baseline_acc - results['ST-SL w/o Migration']['final_acc']
-    migration_contribution_f1 = baseline_f1 - results['ST-SL w/o Migration']['final_f1']
-    
-    print(f"\nCTME Contribution:")
-    print(f"  Accuracy: {ctme_contribution_acc:+.4f}")
-    print(f"  F1 Score: {ctme_contribution_f1:+.4f}")
-    
-    print(f"\nDynamic Tree Contribution:")
-    print(f"  Accuracy: {tree_contribution_acc:+.4f}")
-    print(f"  F1 Score: {tree_contribution_f1:+.4f}")
-    
-    print(f"\nMigration Handling Contribution:")
-    print(f"  Accuracy: {migration_contribution_acc:+.4f}")
-    print(f"  F1 Score: {migration_contribution_f1:+.4f}")
-    
-    return {
-        'ctme_contribution': {'acc': ctme_contribution_acc, 'f1': ctme_contribution_f1},
-        'tree_contribution': {'acc': tree_contribution_acc, 'f1': tree_contribution_f1},
-        'migration_contribution': {'acc': migration_contribution_acc, 'f1': migration_contribution_f1}
-    }
+        print(f"  Test Acc: {acc:.4f} (Δ = {acc - baseline_acc:+.4f})")
+        print(f"  Test F1:  {f1:.4f} (Δ = {f1 - baseline_f1:+.4f})")
+        print(f"  Best Val Acc: {results[variant]['best_val_acc']:.4f}, "
+              f"Converged: {results[variant]['convergence_round']}")
+
+    contributions = {}
+    for variant, key in [('ST-SL w/o CTME', 'ctme'),
+                         ('ST-SL w/o Tree', 'tree'),
+                         ('ST-SL w/o Migration Handling', 'migration')]:
+        contributions[key] = {
+            'acc': baseline_acc - results[variant]['final_acc'],
+            'f1': baseline_f1 - results[variant]['final_f1'],
+        }
+
+    print("\nComponent contribution (Full - variant, test set):")
+    for key, value in contributions.items():
+        print(f"  {key:10s} Acc {value['acc']:+.4f}, F1 {value['f1']:+.4f}")
+
+    return contributions
 
 
 def save_ablation_results(results, output_dir='results/ablation_study_sc2'):
-    """保存消融实验结果"""
+    """保存消融实验结果（CSV + 图）。"""
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(f"{output_dir}/tables", exist_ok=True)
     os.makedirs(f"{output_dir}/figures", exist_ok=True)
-    
+
     table_data = []
-    for name, data in results.items():
+    for name in VARIANT_NAMES:
+        data = results[name]
         table_data.append({
             'Algorithm': name,
-            'Final Accuracy': f"{data['final_acc']:.4f}",
-            'Final F1': f"{data['final_f1']:.4f}"
+            'Test Accuracy': f"{data['final_acc']:.4f}",
+            'Test F1': f"{data['final_f1']:.4f}",
+            'Best Val Accuracy': f"{data['best_val_acc']:.4f}",
+            'Convergence Round': data['convergence_round'],
         })
-    
-    df = pd.DataFrame(table_data)
-    df.to_csv(f"{output_dir}/tables/ablation_comparison.csv", index=False)
+
+    pd.DataFrame(table_data).to_csv(
+        f"{output_dir}/tables/ablation_comparison.csv", index=False
+    )
     print(f"\nSaved comparison table to {output_dir}/tables/ablation_comparison.csv")
-    
+
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-    
-    for name, data in results.items():
-        axes[0].plot(data['history']['rounds'], data['history']['accuracy'],
-                    marker='o', label=name, linewidth=2)
+    for name in VARIANT_NAMES:
+        hist = results[name]['history']
+        axes[0].plot(hist['rounds'], hist['accuracy'], marker='o', label=name, linewidth=2)
+        axes[1].plot(hist['rounds'], hist['f1'], marker='s', label=name, linewidth=2)
+
     axes[0].set_xlabel('Round')
-    axes[0].set_ylabel('Accuracy')
-    axes[0].set_title('Ablation Study on SC2: Accuracy Comparison')
+    axes[0].set_ylabel('Validation Accuracy')
+    axes[0].set_title('Ablation Study on SC2: Validation Accuracy')
     axes[0].legend()
     axes[0].grid(True, alpha=0.3)
-    
-    for name, data in results.items():
-        axes[1].plot(data['history']['rounds'], data['history']['f1'],
-                    marker='s', label=name, linewidth=2)
+
     axes[1].set_xlabel('Round')
-    axes[1].set_ylabel('F1 Score')
-    axes[1].set_title('Ablation Study on SC2: F1 Score Comparison')
+    axes[1].set_ylabel('Validation F1')
+    axes[1].set_title('Ablation Study on SC2: Validation F1')
     axes[1].legend()
     axes[1].grid(True, alpha=0.3)
-    
+
     plt.tight_layout()
     plt.savefig(f"{output_dir}/figures/ablation_curves.png", dpi=300, bbox_inches='tight')
     print(f"Saved curves to {output_dir}/figures/ablation_curves.png")
-    
+
     fig, ax = plt.subplots(figsize=(12, 6))
-    
-    algorithms = list(results.keys())
-    accuracies = [results[name]['final_acc'] for name in algorithms]
-    f1_scores = [results[name]['final_f1'] for name in algorithms]
-    
-    x = np.arange(len(algorithms))
+    accuracies = [results[name]['final_acc'] for name in VARIANT_NAMES]
+    f1_scores = [results[name]['final_f1'] for name in VARIANT_NAMES]
+
+    x = np.arange(len(VARIANT_NAMES))
     width = 0.35
-    
-    bars1 = ax.bar(x - width/2, accuracies, width, label='Accuracy', alpha=0.8)
-    bars2 = ax.bar(x + width/2, f1_scores, width, label='F1 Score', alpha=0.8)
-    
+    bars1 = ax.bar(x - width / 2, accuracies, width, label='Test Accuracy', alpha=0.8)
+    bars2 = ax.bar(x + width / 2, f1_scores, width, label='Test F1', alpha=0.8)
+
     ax.set_xlabel('Algorithm Variant')
     ax.set_ylabel('Score')
-    ax.set_title('ST-SL Ablation Study on DARPA SC2 (Aligned Config)')
+    ax.set_title('ST-SL Ablation Study on DARPA SC2 (Val selection / Test report)')
     ax.set_xticks(x)
-    ax.set_xticklabels(algorithms, rotation=15, ha='right')
+    ax.set_xticklabels(VARIANT_NAMES, rotation=15, ha='right')
     ax.legend()
     ax.grid(True, alpha=0.3, axis='y')
-    
-    for bar in bars1:
-        height = bar.get_height()
-        ax.annotate(f'{height:.3f}',
-                    xy=(bar.get_x() + bar.get_width() / 2, height),
-                    xytext=(0, 3), textcoords="offset points",
-                    ha='center', va='bottom', fontsize=9)
-    for bar in bars2:
-        height = bar.get_height()
-        ax.annotate(f'{height:.3f}',
-                    xy=(bar.get_x() + bar.get_width() / 2, height),
-                    xytext=(0, 3), textcoords="offset points",
-                    ha='center', va='bottom', fontsize=9)
-    
+
+    for bars in (bars1, bars2):
+        for bar in bars:
+            ax.annotate(f'{bar.get_height():.3f}',
+                        xy=(bar.get_x() + bar.get_width() / 2, bar.get_height()),
+                        xytext=(0, 3), textcoords="offset points",
+                        ha='center', va='bottom', fontsize=9)
+
     plt.tight_layout()
     plt.savefig(f"{output_dir}/figures/ablation_bar_chart.png", dpi=300, bbox_inches='tight')
     print(f"Saved bar chart to {output_dir}/figures/ablation_bar_chart.png")
-    
     plt.close('all')
 
 
 def main():
     parser = argparse.ArgumentParser(description="ST-SL Ablation Study on DARPA SC2 Dataset")
-    parser.add_argument(
-        '--sc2_data_path', type=str, default=None, required=True,
-        help='Path to the DARPA SC2 pickle dataset file'
-    )
+    parser.add_argument('--sc2_data_path', type=str, required=True,
+                        help='Path to the DARPA SC2 pickle dataset file')
+    parser.add_argument('--num_rounds', type=int, default=30,
+                        help='Max training rounds (default: 30)')
+    parser.add_argument('--seed', type=int, default=42, help='Random seed')
+    parser.add_argument('--model', type=str, default='CNN2DSmall',
+                        choices=['CNN2D', 'CNN2DSmall'],
+                        help='CPU default: CNN2DSmall; use CNN2D on GPU')
+    parser.add_argument('--max_batches', type=int, default=None,
+                        help='Max batches per client per round; None = full epoch')
+    parser.add_argument('--eval_interval', type=int, default=1,
+                        help='Evaluation interval (default: every round)')
+    parser.add_argument('--val_ratio', type=float, default=0.2,
+                        help='Validation ratio inside each client train split')
+    parser.add_argument('--legacy_behavior', action='store_true',
+                        help='复现旧行为：迁移改 test，且四个变体共享同一个 loader')
     args = parser.parse_args()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
-    
+
     results = run_ablation_experiment(
-        num_rounds=30,
+        num_rounds=args.num_rounds,
         device=device,
-        seed=42,
-        sc2_data_path=args.sc2_data_path
+        seed=args.seed,
+        sc2_data_path=args.sc2_data_path,
+        legacy_behavior=args.legacy_behavior,
+        max_batches=args.max_batches,
+        eval_interval=args.eval_interval,
+        val_ratio=args.val_ratio,
+        model_name=args.model,
     )
-    
+
     if results is None:
         print("\nAblation study failed.")
         return
-    
+
     analyze_ablation_results(results)
     save_ablation_results(results)
-    
+
     print("\n" + "=" * 70)
     print("Ablation Study on DARPA SC2 Completed!")
     print("=" * 70)

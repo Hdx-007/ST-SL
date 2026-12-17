@@ -50,6 +50,12 @@ def run_section_3_3_1(args):
         time_window=args.time_window,
         data_mode=data_mode,
         sc2_data_path=sc2_data_path,
+        model_name=args.model,
+        val_ratio=args.val_ratio,
+        max_batches_per_client=args.max_batches,
+        eval_interval=args.eval_interval,
+        legacy_behavior=args.legacy_behavior,
+        seed=args.seed,
     )
 
     # 运行实验
@@ -142,14 +148,27 @@ def main():
                        help='Data mode: synthetic (default) or sc2 (DARPA SC2 real dataset)')
     parser.add_argument('--sc2_data_path', type=str, default=None,
                        help='Path to SC2 dataset pickle file (used when --data sc2)')
+    parser.add_argument('--legacy_behavior', action='store_true',
+                       help='复现旧行为：迁移同时改写 test，且各算法共享同一个被改写的 loader')
+    parser.add_argument('--seed', type=int, default=42,
+                       help='随机种子（团队口径：42/43/44）')
+    parser.add_argument('--model', type=str, default='CNN2DSmall',
+                       choices=['CNN2D', 'CNN2DSmall'],
+                       help='CPU fallback default: CNN2DSmall; use --model CNN2D on GPU')
+    parser.add_argument('--max_batches', type=int, default=None,
+                       help='每客户端每轮最大 batch 数；默认 None 表示完整 epoch')
+    parser.add_argument('--eval_interval', type=int, default=1,
+                       help='周期评估间隔（默认每轮）')
+    parser.add_argument('--val_ratio', type=float, default=0.2,
+                       help='训练集内部按时间切给 validation 的比例')
 
     # 实验参数
     parser.add_argument('--num_clients', type=int, default=50,
                        help='Number of clients (default: 50)')
-    parser.add_argument('--num_rounds', type=int, default=100,
-                       help='Number of training rounds (default: 100)')
-    parser.add_argument('--local_epochs', type=int, default=5,
-                       help='Number of local epochs (default: 5)')
+    parser.add_argument('--num_rounds', type=int, default=30,
+                       help='Maximum training rounds (default: 30)')
+    parser.add_argument('--local_epochs', type=int, default=2,
+                       help='Number of local epochs (default: 2)')
     parser.add_argument('--learning_rate', type=float, default=0.01,
                        help='Learning rate (default: 0.01)')
     parser.add_argument('--batch_size', type=int, default=32,

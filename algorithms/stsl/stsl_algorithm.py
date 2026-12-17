@@ -29,7 +29,7 @@ class STSLAlgorithm(BaseAlgorithm):
                  learning_rate=0.01, local_epochs=5,
                  num_clients=50, branch_factor=3, tree_depth=4,
                  ctme_interval=5, similarity_threshold=0.8, fusion_ratio=0.5,
-                 enable_ctme=True):
+                 enable_ctme=True, max_batches_per_client=None, eval_interval=1):
         """
         Args:
             num_clients: 客户端数量
@@ -40,7 +40,9 @@ class STSLAlgorithm(BaseAlgorithm):
             fusion_ratio: 融合比例
             enable_ctme: 是否启用CTME机制
         """
-        super().__init__(model_class, model_config, device, learning_rate, local_epochs)
+        super().__init__(model_class, model_config, device, learning_rate, local_epochs,
+                         max_batches_per_client=max_batches_per_client,
+                         eval_interval=eval_interval)
         
         self.num_clients = num_clients
         self.enable_ctme = enable_ctme
@@ -84,8 +86,9 @@ class STSLAlgorithm(BaseAlgorithm):
         
     def initialize(self, client_ids: List[int]):
         """初始化ST-SL"""
-        # 构建树结构
+        # 构建树结构，并登记社区分支（迁移时重挂载用）
         self.tree.build_tree()
+        self.tree.configure_communities(self.community_a, self.community_b)
         
         # 初始化客户端模型
         for client_id in client_ids:
@@ -133,8 +136,7 @@ class STSLAlgorithm(BaseAlgorithm):
                 self.client_community[cid] = 'B'
                 self.community_a.remove(cid)
                 self.community_b.append(cid)
-                self.migrated_clients.add(cid)
-                
+                self.migrated_clients.add(cid)                
                 # 丢弃旧模型，从Community B的聚合模型重新初始化
                 if cid in self.client_models:
                     if 'B' in self.community_models:
@@ -144,8 +146,8 @@ class STSLAlgorithm(BaseAlgorithm):
                         # 如果B还没有聚合模型，创建新模型
                         self.client_models[cid] = self.model_class(**self.model_config).to(self.device)
                 
-                # 更新树中的节点类型为Type 3（NODE_TYPE_MIGRANT，跨区域迁移）
-                self.tree.client_types[cid] = DynamicTree.NODE_TYPE_MIGRANT
+                # 更新树中的节点类型，并把 client 重挂到新社区分支
+                self.tree.remount_client(cid, self.client_community[cid])
                 self.migration_count += 1
         
         # B -> A: 从Community B中随机选择SU迁移到A
@@ -168,8 +170,8 @@ class STSLAlgorithm(BaseAlgorithm):
                     else:
                         self.client_models[cid] = self.model_class(**self.model_config).to(self.device)
                 
-                # 更新树中的节点类型为Type 3（NODE_TYPE_MIGRANT，跨区域迁移）
-                self.tree.client_types[cid] = DynamicTree.NODE_TYPE_MIGRANT
+                # 更新树中的节点类型，并把 client 重挂到新社区分支
+                self.tree.remount_client(cid, self.client_community[cid])
                 self.migration_count += 1
     
     def aggregate(self, client_models: Dict[int, Dict], client_weights: Dict[int, float] = None):
@@ -338,7 +340,7 @@ class STSLAlgorithm(BaseAlgorithm):
                 migration_config=migration_config
             )
             
-            if round_idx % eval_interval == 0:
+            if round_idx % eval_interval == 0 or round_idx == num_rounds:
                 history['rounds'].append(round_idx)
                 history['accuracy'].append(metrics['global_accuracy'])
                 history['f1'].append(metrics['global_f1'])
@@ -348,6 +350,10 @@ class STSLAlgorithm(BaseAlgorithm):
                 print(f"Round {round_idx}: Acc={metrics['global_accuracy']:.4f}, "
                       f"F1={metrics['global_f1']:.4f}, Loss={metrics['avg_local_loss']:.4f}, "
                       f"Migrations={metrics['migration_count']}")
+            
+            if self.check_convergence(metrics['global_f1'], round_idx):
+                print(f"Converged at round {round_idx} (F1={metrics['global_f1']:.4f})")
+                break
         
         return history
     

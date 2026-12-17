@@ -101,6 +101,9 @@ class DynamicTree:
         # 客户端状态跟踪
         self.client_types: Dict[int, int] = {}  # 客户端类型
         self.client_locations: Dict[int, str] = {}  # 客户端位置
+
+        # 社区 -> 叶节点分支（迁移时把 client 重挂到目标社区的叶节点）
+        self.community_leaves: Dict[str, List['TreeNode']] = {}
         
     def _get_next_node_id(self) -> int:
         """获取下一个节点ID"""
@@ -211,6 +214,48 @@ class DynamicTree:
             else:
                 self.client_types[client_id] = self.NODE_TYPE_MIGRANT
     
+    def configure_communities(self, community_a: List[int], community_b: List[int]):
+        """把叶节点按社区划分，供迁移时重挂载使用。
+
+        只做最小可用映射：前半叶节点归 A，后半归 B，不做全局结构优化。
+        """
+        leaves = self.get_leaves()
+        if not leaves:
+            return
+        half = len(leaves) // 2
+        self.community_leaves = {
+            'A': leaves[:half] if half > 0 else leaves,
+            'B': leaves[half:] if half > 0 else leaves,
+        }
+
+    def remount_client(self, client_id: int, new_community: str):
+        """迁移时把 client 重挂到目标社区分支的叶节点。
+
+        选择目标社区中当前 client 数最少的叶节点，保持负载均衡；
+        祖先节点的聚合在下一轮 aggregate_upward 中整体重算。
+        """
+        if not self.community_leaves or new_community not in self.community_leaves:
+            self.client_types[client_id] = self.NODE_TYPE_MIGRANT
+            return
+
+        old_node = self.client_to_node.get(client_id)
+        candidates = self.community_leaves[new_community]
+        target = min(candidates, key=lambda node: (len(node.clients), node.node_id))
+
+        if old_node is target:
+            self.client_types[client_id] = self.NODE_TYPE_STATIONARY
+            return
+
+        if old_node is not None:
+            old_node.remove_client(client_id)
+        target.add_client(client_id)
+        self.client_to_node[client_id] = target
+        self.client_types[client_id] = self.NODE_TYPE_MIGRANT
+
+    def get_representative_count(self) -> int:
+        """跨层聚合代表数 m：默认取根节点分支数。"""
+        return len(self.root.children) if self.root is not None else 0
+
     def update_tree_structure(self, client_performances: Dict[int, float]):
         """
         根据性能动态更新树结构
@@ -320,7 +365,12 @@ class DynamicTreeAggregator:
         """
         if client_weights is None:
             client_weights = {cid: 1.0 for cid in client_models.keys()}
-        
+
+        # 每轮聚合前清空所有节点的模型状态：
+        # 本轮没有活跃 client 的叶节点不能再把上一轮的旧模型分发下去
+        for node in self.tree.nodes.values():
+            node.model_state = None
+
         # 叶节点聚合
         leaf_models = {}
         for leaf in self.tree.get_leaves():

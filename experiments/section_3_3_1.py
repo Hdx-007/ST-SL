@@ -7,6 +7,7 @@ Section 3.3.1 跨区域泛化实验
 """
 import os
 import sys
+import copy
 import torch
 import numpy as np
 import random
@@ -54,11 +55,19 @@ class CrossRegionExperiment:
     def __init__(self, num_clients=50, num_rounds=100, local_epochs=1,
                  learning_rate=0.01, batch_size=32, device='cpu',
                  results_dir='results', time_window=60,
-                 data_mode='synthetic', sc2_data_path=None):
+                 data_mode='synthetic', sc2_data_path=None,
+                 model_name='CNN2DSmall', val_ratio=0.2,
+                 max_batches_per_client=None, eval_interval=1,
+                 legacy_behavior=False, seed=42):
         """
         Args:
             data_mode: 'synthetic' 或 'sc2'
             sc2_data_path: SC2数据集pickle文件路径（data_mode='sc2'时必需）
+            model_name: 'CNN2D' 或 'CNN2DSmall'
+            val_ratio: 训练集内部按时间切给 validation 的比例
+            max_batches_per_client: 每客户端每轮最大 batch 数；None 表示完整 epoch
+            eval_interval: 周期评估间隔（默认 1，便于按轮判断收敛）
+            legacy_behavior: True 时复现旧行为（test 也被迁移改写、算法共享 loader）
         """
         self.num_clients = num_clients
         self.num_rounds = num_rounds
@@ -70,16 +79,30 @@ class CrossRegionExperiment:
         self.time_window = time_window
         self.data_mode = data_mode
         self.sc2_data_path = sc2_data_path
+        self.val_ratio = val_ratio
+        self.max_batches_per_client = max_batches_per_client
+        self.eval_interval = eval_interval
+        self.legacy_behavior = legacy_behavior
+        self.seed = seed
 
-        # 迁移参数（可由外部设置）
+        # 迁移参数：每两轮、每方向 1 个 client
         self.migration_interval = 2
-        self.num_migrations = 2
+        self.num_migrations = 1
+
+        # 模型选择
+        self.model_name = model_name
+        if model_name == 'CNN2D':
+            from models.cnn2d import CNN2D as SelectedModel
+        elif model_name == 'CNN2DSmall':
+            from models.cnn2d import CNN2DSmall as SelectedModel
+        else:
+            raise ValueError(f"Unknown model_name: {model_name}")
 
         # 根据数据模式设置模型配置
         if data_mode == 'sc2':
             # SC2数据: 20维特征 (snr, mcs, centerFreq, bandwidth, psd x 16)
             self.input_width = 20
-            self.model_class = CNN2DSmall
+            self.model_class = SelectedModel
             self.model_config = {
                 'input_channels': 1,
                 'num_classes': 2,
@@ -91,7 +114,7 @@ class CrossRegionExperiment:
             # 合成数据: 10维特征
             self.input_width = 10
             self.data_generator = SyntheticDataGenerator(
-                time_window=time_window, freq_bins=10, random_seed=42
+                time_window=time_window, freq_bins=10, random_seed=seed
             )
             self.model_config = {
                 'input_channels': 1,
@@ -100,7 +123,7 @@ class CrossRegionExperiment:
                 'input_width': self.input_width,
                 'dropout': 0.3
             }
-            self.model_class = CNN2DSmall
+            self.model_class = SelectedModel
 
         # 实验结果
         self.histories: Dict[str, Dict] = {}
@@ -119,6 +142,15 @@ class CrossRegionExperiment:
         else:
             self._prepare_synthetic_data()
 
+        # 保存一份未被迁移改写的初始数据，供每个算法各自克隆
+        self._data_snapshot = self.data_loader
+
+    def _fresh_loader(self):
+        """返回本次算法运行专用的数据快照（legacy 模式下退回共享 loader）。"""
+        if self.legacy_behavior:
+            return self.data_loader
+        return self._data_snapshot.clone()
+
     def _prepare_sc2_data(self):
         """准备SC2真实数据"""
         from data.sc2_data_loader import SC2FederatedDataLoader
@@ -132,6 +164,8 @@ class CrossRegionExperiment:
             batch_size=self.batch_size,
             min_frames=10000,
             train_ratio=0.8,
+            val_ratio=self.val_ratio,
+            legacy_migration=self.legacy_behavior,
         )
 
         # 从数据加载器获取Community映射
@@ -158,7 +192,8 @@ class CrossRegionExperiment:
         self.data_loader = TimeSeriesFederatedDataLoader(
             train_sequences, test_sequences,
             batch_size=self.batch_size,
-            time_window=self.time_window
+            time_window=self.time_window,
+            val_ratio=self.val_ratio,
         )
 
         self.train_sequences = train_sequences
@@ -190,8 +225,34 @@ class CrossRegionExperiment:
         )
 
         num_train = int(len(new_sequence) * 0.8)
-        self.data_loader.update_train_data(client_id, new_sequence[:num_train])
-        self.data_loader.update_test_data(client_id, new_sequence[num_train:])
+        num_fit = int(num_train * (1 - self.val_ratio))
+        self.data_loader.update_train_data(client_id, new_sequence[:num_fit])
+        self.data_loader.update_val_data(client_id, new_sequence[num_fit:num_train])
+        if self.legacy_behavior:
+            self.data_loader.update_test_data(client_id, new_sequence[num_train:])
+
+    def _finalize_result(self, algo, history, algorithm_type):
+        """最终测试评估 + 验证集指标 + 通信量（实际模型大小）。"""
+        test_metrics = algo.evaluate_final(self.data_loader)
+        rounds_run = algo.convergence_round if algo.convergence_round > 0 else self.num_rounds
+        num_params, size_mb = algo.get_model_size_mb()
+        tree = getattr(algo, 'tree', None)
+        m = tree.get_representative_count() if tree is not None else 3
+        comm_mb = MetricsCalculator.calculate_communication_cost(
+            algorithm_type, self.num_clients, rounds_run, size_mb, m
+        )
+        return {
+            'final_accuracy': test_metrics['global_accuracy'],
+            'final_f1': test_metrics['global_f1'],
+            'final_val_accuracy': history['accuracy'][-1] if history['accuracy'] else 0.0,
+            'best_accuracy': max(history['accuracy']) if history['accuracy'] else 0.0,
+            'best_f1': max(history['f1']) if history['f1'] else 0.0,
+            'convergence_round': algo.convergence_round,
+            'rounds_run': rounds_run,
+            'comm_cost_gb': comm_mb / 1024,
+            'model_params': num_params,
+            'model_size_mb': size_mb,
+        }
 
     def run_cnn2d_baseline(self):
         """运行CNN2D独立训练基线"""
@@ -204,79 +265,81 @@ class CrossRegionExperiment:
 
         client_accs = []
         client_f1s = []
+        client_val_accs = []
+        client_val_f1s = []
 
         client_ids = self.data_loader.get_client_ids()
+
+        algo = FedAvg(
+            self.model_class, self.model_config, self.device,
+            self.learning_rate, self.local_epochs,
+            max_batches_per_client=self.max_batches_per_client,
+        )
 
         for client_id in client_ids:
             # 创建模型
             model = self.model_class(**self.model_config).to(self.device)
-
-            # 创建算法实例用于评估
-            algo = FedAvg(self.model_class, self.model_config, self.device,
-                         self.learning_rate, self.local_epochs)
             algo.global_model = model
 
-            # 获取该客户端自己的训练数据
+            # 训练 / 验证 / 测试严格分离
             train_loader = self.data_loader.get_client_train_loader(client_id)
+            val_loader = self.data_loader.get_client_val_loader(client_id)
+            test_loader = self.data_loader.get_client_test_loader(client_id)
 
-            # 优化器
             optimizer = optim.SGD(model.parameters(), lr=self.learning_rate, momentum=0.9)
             criterion = nn.CrossEntropyLoss()
 
-            # 本地训练
-            model.train()
+            best_val_acc = -1.0
+            best_val_f1 = 0.0
+            best_state = None
             for epoch in range(self.local_epochs):
+                model.train()
+                batch_count = 0
                 for data, target in train_loader:
+                    if (self.max_batches_per_client is not None
+                            and batch_count >= self.max_batches_per_client):
+                        break
                     data, target = data.to(self.device), target.to(self.device)
                     optimizer.zero_grad()
                     output = model(data)
                     loss = criterion(output, target)
                     loss.backward()
                     optimizer.step()
+                    batch_count += 1
 
-            # 模拟迁移后评估
-            if self.data_mode == 'sc2':
-                # SC2: 使用特征交换模拟迁移
-                test_loader = self.data_loader.get_client_test_loader(client_id)
-                # 先在原始测试集上评估
-                acc_before, f1_before, _ = algo.evaluate(model, test_loader)
+                # 模型选择只看 validation
+                val_acc, val_f1, _ = algo.evaluate(model, val_loader)
+                if val_acc > best_val_acc:
+                    best_val_acc = val_acc
+                    best_val_f1 = val_f1
+                    best_state = copy.deepcopy(model.state_dict())
 
-                # 模拟迁移：替换测试数据的特征
-                self._sc2_migrate_client(client_id)
-                migrated_test_loader = self.data_loader.get_client_test_loader(client_id)
-                acc, f1, _ = algo.evaluate(model, migrated_test_loader)
-            else:
-                # 合成数据: 生成新分布的测试数据
-                if client_id < 25:
-                    new_feature_config = FeatureTypes.LOW_ACTIVITY_LONG
-                else:
-                    new_feature_config = FeatureTypes.HIGH_ACTIVITY_SHORT
+            if best_state is not None:
+                model.load_state_dict(best_state)
+                algo.global_model = model
 
-                new_sequence = self.data_generator.generate_continuous_sequence(
-                    new_feature_config, sequence_length=500
-                )
-                test_start = int(len(new_sequence) * 0.8)
-                test_sequence = new_sequence[test_start:]
-                from data.synthetic_generator import TimeSeriesDataset
-                from torch.utils.data import DataLoader
-                test_dataset = TimeSeriesDataset([(0, test_sequence)], time_window=60)
-                migrated_test_loader = DataLoader(test_dataset, batch_size=32, shuffle=False)
-                acc, f1, _ = algo.evaluate(model, migrated_test_loader)
+            # test 只在最后评估一次
+            acc, f1, _ = algo.evaluate(model, test_loader)
 
             client_accs.append(acc)
             client_f1s.append(f1)
+            client_val_accs.append(best_val_acc)
+            client_val_f1s.append(best_val_f1)
 
             if (client_id + 1) % 10 == 0:
                 print(f"  CNN2D: {client_id + 1}/{len(client_ids)} clients done")
 
         avg_acc = sum(client_accs) / len(client_accs)
         avg_f1 = sum(client_f1s) / len(client_f1s)
+        avg_val_acc = sum(client_val_accs) / len(client_val_accs)
+        avg_val_f1 = sum(client_val_f1s) / len(client_val_f1s)
+        num_params, size_mb = algo.get_model_size_mb()
 
         history = {
-            'rounds': list(range(1, self.num_rounds + 1)),
-            'accuracy': [avg_acc] * self.num_rounds,
-            'f1': [avg_f1] * self.num_rounds,
-            'loss': [0.5] * self.num_rounds,
+            'rounds': list(range(1, self.local_epochs + 1)),
+            'accuracy': [avg_val_acc] * self.local_epochs,
+            'f1': [avg_val_f1] * self.local_epochs,
+            'loss': [0.0] * self.local_epochs,
         }
 
         self.histories['CNN2D'] = history
@@ -284,14 +347,19 @@ class CrossRegionExperiment:
         result = {
             'final_accuracy': avg_acc,
             'final_f1': avg_f1,
-            'best_accuracy': avg_acc,
-            'best_f1': avg_f1,
-            'convergence_round': self.num_rounds,
+            'best_accuracy': avg_val_acc,
+            'best_f1': avg_val_f1,
+            'final_val_accuracy': avg_val_acc,
+            'convergence_round': -1,
+            'rounds_run': 0,
             'comm_cost_gb': 0,
+            'model_params': num_params,
+            'model_size_mb': size_mb,
         }
 
         self.results['CNN2D'] = result
-        print(f"CNN2D - Final Acc: {avg_acc:.4f}, F1: {avg_f1:.4f}")
+        print(f"CNN2D - Test Acc: {avg_acc:.4f}, F1: {avg_f1:.4f}, "
+              f"Best Val Acc: {avg_val_acc:.4f}")
 
         return history, result
 
@@ -302,7 +370,10 @@ class CrossRegionExperiment:
         print("="*60)
 
         algo = FedAvg(self.model_class, self.model_config, self.device,
-                     self.learning_rate, self.local_epochs)
+                     self.learning_rate, self.local_epochs,
+                     max_batches_per_client=self.max_batches_per_client,
+                     eval_interval=self.eval_interval)
+        val_view = self.data_loader.validation_view()
 
         if self.data_mode == 'sc2':
             # SC2模式：使用自定义迁移逻辑
@@ -316,22 +387,16 @@ class CrossRegionExperiment:
                 migration_interval=self.migration_interval,
                 num_migrations=self.num_migrations
             )
-            history = algo.train(self.data_loader, self.num_rounds, eval_interval=10)
+            history = algo.train(val_view, self.num_rounds, eval_interval=self.eval_interval)
 
         self.histories['FL'] = history
 
-        result = {
-            'final_accuracy': history['accuracy'][-1],
-            'final_f1': history['f1'][-1],
-            'best_accuracy': max(history['accuracy']),
-            'best_f1': max(history['f1']),
-            'convergence_round': MetricsCalculator.calculate_convergence_round(history),
-            'comm_cost_gb': MetricsCalculator.calculate_communication_cost(
-                'fl', self.num_clients, self.num_rounds, 1.0) / 1024,
-        }
+        result = self._finalize_result(algo, history, 'fl')
 
         self.results['FL'] = result
-        print(f"FL - Final Acc: {result['final_accuracy']:.4f}, F1: {result['final_f1']:.4f}")
+        print(f"FL - Test Acc: {result['final_accuracy']:.4f}, F1: {result['final_f1']:.4f}, "
+              f"Best Val Acc: {result['best_accuracy']:.4f}, "
+              f"Converged: {result['convergence_round']}")
 
         return history, result
 
@@ -342,7 +407,10 @@ class CrossRegionExperiment:
         print("="*60)
 
         algo = SwarmLearning(self.model_class, self.model_config, self.device,
-                            self.learning_rate, self.local_epochs, enable_leader=True)
+                            self.learning_rate, self.local_epochs, enable_leader=True,
+                            max_batches_per_client=self.max_batches_per_client,
+                            eval_interval=self.eval_interval)
+        val_view = self.data_loader.validation_view()
 
         if self.data_mode == 'sc2':
             history = self._run_algorithm_with_sc2_migration(algo, 'SL')
@@ -352,24 +420,19 @@ class CrossRegionExperiment:
                 data_generator=self.data_generator,
                 client_community=self.client_community,
                 migration_interval=self.migration_interval,
-                num_migrations=self.num_migrations
+                num_migrations=self.num_migrations,
+                legacy_migration=self.legacy_behavior,
             )
-            history = algo.train(self.data_loader, self.num_rounds, eval_interval=10)
+            history = algo.train(val_view, self.num_rounds, eval_interval=self.eval_interval)
 
         self.histories['SL'] = history
 
-        result = {
-            'final_accuracy': history['accuracy'][-1],
-            'final_f1': history['f1'][-1],
-            'best_accuracy': max(history['accuracy']),
-            'best_f1': max(history['f1']),
-            'convergence_round': MetricsCalculator.calculate_convergence_round(history),
-            'comm_cost_gb': MetricsCalculator.calculate_communication_cost(
-                'sl', self.num_clients, self.num_rounds, 1.0) / 1024,
-        }
+        result = self._finalize_result(algo, history, 'sl')
 
         self.results['SL'] = result
-        print(f"SL - Final Acc: {result['final_accuracy']:.4f}, F1: {result['final_f1']:.4f}")
+        print(f"SL - Test Acc: {result['final_accuracy']:.4f}, F1: {result['final_f1']:.4f}, "
+              f"Best Val Acc: {result['best_accuracy']:.4f}, "
+              f"Converged: {result['convergence_round']}")
 
         return history, result
 
@@ -381,7 +444,10 @@ class CrossRegionExperiment:
 
         algo = HierarchicalFL(self.model_class, self.model_config, self.device,
                              self.learning_rate, self.local_epochs,
-                             num_edge_servers=5)
+                             num_edge_servers=5,
+                             max_batches_per_client=self.max_batches_per_client,
+                             eval_interval=self.eval_interval)
+        val_view = self.data_loader.validation_view()
 
         client_ids = self.data_loader.get_client_ids()
         algo.initialize_models(client_ids)
@@ -394,24 +460,19 @@ class CrossRegionExperiment:
                 data_generator=self.data_generator,
                 client_community=self.client_community,
                 migration_interval=self.migration_interval,
-                num_migrations=self.num_migrations
+                num_migrations=self.num_migrations,
+                legacy_migration=self.legacy_behavior,
             )
-            history = algo.train(self.data_loader, self.num_rounds, eval_interval=10)
+            history = algo.train(val_view, self.num_rounds, eval_interval=self.eval_interval)
 
         self.histories['HFL'] = history
 
-        result = {
-            'final_accuracy': history['accuracy'][-1],
-            'final_f1': history['f1'][-1],
-            'best_accuracy': max(history['accuracy']),
-            'best_f1': max(history['f1']),
-            'convergence_round': MetricsCalculator.calculate_convergence_round(history),
-            'comm_cost_gb': MetricsCalculator.calculate_communication_cost(
-                'hfl', self.num_clients, self.num_rounds, 1.0) / 1024,
-        }
+        result = self._finalize_result(algo, history, 'hfl')
 
         self.results['HFL'] = result
-        print(f"HFL - Final Acc: {result['final_accuracy']:.4f}, F1: {result['final_f1']:.4f}")
+        print(f"HFL - Test Acc: {result['final_accuracy']:.4f}, F1: {result['final_f1']:.4f}, "
+              f"Best Val Acc: {result['best_accuracy']:.4f}, "
+              f"Converged: {result['convergence_round']}")
 
         return history, result
 
@@ -426,7 +487,10 @@ class CrossRegionExperiment:
                             num_clients=self.num_clients,
                             branch_factor=3, tree_depth=4,
                             ctme_interval=5, similarity_threshold=0.8,
-                            enable_ctme=False)
+                            enable_ctme=False,
+                            max_batches_per_client=self.max_batches_per_client,
+                            eval_interval=self.eval_interval)
+        val_view = self.data_loader.validation_view()
 
         migration_config = {
             'interval': self.migration_interval,
@@ -437,24 +501,18 @@ class CrossRegionExperiment:
             # SC2模式：使用自定义迁移逻辑
             history = self._run_stsl_with_sc2_migration(algo, migration_config)
         else:
-            history = algo.train(self.data_loader, self.num_rounds, eval_interval=10,
+            history = algo.train(val_view, self.num_rounds, eval_interval=self.eval_interval,
                                 enable_migration=True, migration_config=migration_config)
 
         self.histories['ST-SL'] = history
 
-        result = {
-            'final_accuracy': history['accuracy'][-1],
-            'final_f1': history['f1'][-1],
-            'best_accuracy': max(history['accuracy']),
-            'best_f1': max(history['f1']),
-            'convergence_round': MetricsCalculator.calculate_convergence_round(history),
-            'comm_cost_gb': MetricsCalculator.calculate_communication_cost(
-                'stsl', self.num_clients, self.num_rounds, 1.0) / 1024,
-            'migration_count': history.get('migration_count', [0])[-1],
-        }
+        result = self._finalize_result(algo, history, 'stsl')
+        result['migration_count'] = history.get('migration_count', [0])[-1]
 
         self.results['ST-SL'] = result
-        print(f"ST-SL - Final Acc: {result['final_accuracy']:.4f}, F1: {result['final_f1']:.4f}")
+        print(f"ST-SL - Test Acc: {result['final_accuracy']:.4f}, F1: {result['final_f1']:.4f}, "
+              f"Best Val Acc: {result['best_accuracy']:.4f}, "
+              f"Converged: {result['convergence_round']}")
         print(f"ST-SL - Tree Stats: {algo.get_tree_stats()}")
         print(f"ST-SL - CTME Stats: {algo.get_ctme_stats()}")
 
@@ -487,33 +545,37 @@ class CrossRegionExperiment:
         }
 
         migrated_clients_set = set()
+        val_view = self.data_loader.validation_view()
 
         for round_idx in range(1, self.num_rounds + 1):
             # 不在这里增加algo.round，train_round内部会自己增加
             client_ids = self.data_loader.get_client_ids()
 
-            # SC2迁移模拟
+            # SC2迁移模拟：每两轮、每方向 1 个 client
             if round_idx % self.migration_interval == 0:
-                available = [cid for cid in client_ids if cid not in migrated_clients_set]
-                if len(available) < self.num_migrations:
-                    migrated_clients_set.clear()
-                    available = list(client_ids)
+                communities = self.data_loader.get_all_client_communities()
+                migrants = []
+                for comm in ('A', 'B'):
+                    candidates = [cid for cid in client_ids
+                                  if communities.get(cid) == comm
+                                  and cid not in migrated_clients_set]
+                    if not candidates:
+                        migrated_clients_set.clear()
+                        candidates = [cid for cid in client_ids
+                                      if communities.get(cid) == comm]
+                    if candidates:
+                        migrants.extend(random.sample(candidates, 1))
 
-                migrants = random.sample(available, min(self.num_migrations, len(available)))
                 for cid in migrants:
                     self._sc2_migrate_client(cid)
                     migrated_clients_set.add(cid)
-                print(f"  [{algo_name}] Migration round {round_idx}: {len(migrants)} clients migrated: {migrants}")
+                print(f"  [{algo_name}] Migration round {round_idx}: "
+                      f"{len(migrants)} clients migrated: {migrants}")
 
-            # 本地训练
-            if algo_name == 'FL':
-                metrics = algo.train_round(self.data_loader)
-            elif algo_name == 'SL':
-                metrics = algo.train_round(self.data_loader)
-            elif algo_name == 'HFL':
-                metrics = algo.train_round(self.data_loader)
+            # 本地训练（评估走 validation 视图）
+            metrics = algo.train_round(val_view)
 
-            if round_idx % 10 == 0:
+            if round_idx % self.eval_interval == 0 or round_idx == self.num_rounds:
                 history['rounds'].append(round_idx)
                 history['accuracy'].append(metrics['global_accuracy'])
                 history['f1'].append(metrics['global_f1'])
@@ -521,6 +583,11 @@ class CrossRegionExperiment:
 
                 print(f"Round {round_idx}: Acc={metrics['global_accuracy']:.4f}, "
                       f"F1={metrics['global_f1']:.4f}, Loss={metrics['avg_local_loss']:.4f}")
+
+            if algo.check_convergence(metrics['global_f1'], round_idx):
+                print(f"[{algo_name}] Converged at round {round_idx} "
+                      f"(F1={metrics['global_f1']:.4f})")
+                break
 
         return history
 
@@ -535,7 +602,7 @@ class CrossRegionExperiment:
         algo.initialize(client_ids)
 
         migration_interval = migration_config.get('interval', 2)
-        num_migrations = migration_config.get('num_migrations', 2)
+        num_migrations = migration_config.get('num_migrations', 1)
 
         history = {
             'rounds': [],
@@ -546,6 +613,7 @@ class CrossRegionExperiment:
         }
 
         migrated_clients_set = set()
+        val_view = self.data_loader.validation_view()
 
         for round_idx in range(1, self.num_rounds + 1):
             # 手动递增algo.round，因为这里不使用algo.train_round()
@@ -555,6 +623,8 @@ class CrossRegionExperiment:
             if round_idx % migration_interval == 0:
                 # 清除上一轮的迁移标记
                 algo.migrated_clients.clear()
+                migrants_a = []
+                migrants_b = []
 
                 # A -> B
                 available_a = [cid for cid in algo.community_a
@@ -566,7 +636,7 @@ class CrossRegionExperiment:
                         algo.community_a.remove(cid)
                         algo.community_b.append(cid)
                         algo.migrated_clients.add(cid)
-                        algo.tree.client_types[cid] = algo.tree.NODE_TYPE_MIGRANT
+                        algo.tree.remount_client(cid, 'B')
                         algo.migration_count += 1
                         # SC2特征交换
                         self._sc2_migrate_client(cid)
@@ -582,7 +652,7 @@ class CrossRegionExperiment:
                         algo.community_b.remove(cid)
                         algo.community_a.append(cid)
                         algo.migrated_clients.add(cid)
-                        algo.tree.client_types[cid] = algo.tree.NODE_TYPE_MIGRANT
+                        algo.tree.remount_client(cid, 'A')
                         algo.migration_count += 1
                         # SC2特征交换
                         self._sc2_migrate_client(cid)
@@ -635,13 +705,13 @@ class CrossRegionExperiment:
             new_client_models = algo.distribute()
             algo.client_models = new_client_models
 
-            # 评估
-            metrics = algo._evaluate_clients(self.data_loader, selected_clients)
+            # 评估（训练期走 validation，最终 test 由 _finalize_result 评估一次）
+            metrics = algo._evaluate_clients(val_view, selected_clients)
             metrics['avg_local_loss'] = sum(client_losses.values()) / len(client_losses)
             metrics['selected_clients'] = len(selected_clients)
             metrics['migration_count'] = algo.migration_count
 
-            if round_idx % 10 == 0:
+            if round_idx % self.eval_interval == 0 or round_idx == self.num_rounds:
                 history['rounds'].append(round_idx)
                 history['accuracy'].append(metrics['global_accuracy'])
                 history['f1'].append(metrics['global_f1'])
@@ -651,6 +721,11 @@ class CrossRegionExperiment:
                 print(f"Round {round_idx}: Acc={metrics['global_accuracy']:.4f}, "
                       f"F1={metrics['global_f1']:.4f}, Loss={metrics['avg_local_loss']:.4f}, "
                       f"Migrations={metrics['migration_count']}")
+
+            if algo.check_convergence(metrics['global_f1'], round_idx):
+                print(f"[ST-SL] Converged at round {round_idx} "
+                      f"(F1={metrics['global_f1']:.4f})")
+                break
 
         return history
 
@@ -667,11 +742,17 @@ class CrossRegionExperiment:
         # 准备数据
         self.prepare_data()
 
-        # 运行各算法
+        # 运行各算法：每个算法都从同一份初始数据快照开始，
+        # 避免前一个算法的迁移改写污染后一个算法（legacy 模式下保持旧的共享行为）
+        self.data_loader = self._fresh_loader()
         self.run_cnn2d_baseline()
+        self.data_loader = self._fresh_loader()
         self.run_fedavg()
+        self.data_loader = self._fresh_loader()
         self.run_swarm_learning()
+        self.data_loader = self._fresh_loader()
         self.run_hierarchical_fl()
+        self.data_loader = self._fresh_loader()
         self.run_stsl()
 
         # 生成报告
@@ -688,8 +769,21 @@ def main():
                        help='实验方案: A=基线, B=迁移频率对比, C=迁移数量对比')
     parser.add_argument('--migration_interval', type=int, default=2,
                        help='迁移间隔（轮数），方案B使用')
-    parser.add_argument('--num_migrations', type=int, default=2,
-                       help='每轮迁移客户端数量，方案C使用')
+    parser.add_argument('--num_migrations', type=int, default=1,
+                       help='每轮每方向迁移客户端数量，方案C使用')
+    parser.add_argument('--seed', type=int, default=42,
+                       help='随机种子（团队口径：42/43/44）')
+    parser.add_argument('--model', type=str, default='CNN2DSmall',
+                       choices=['CNN2D', 'CNN2DSmall'],
+                       help='CPU default: CNN2DSmall; use --model CNN2D on GPU')
+    parser.add_argument('--max_batches', type=int, default=None,
+                       help='每客户端每轮最大 batch 数；默认 None 表示完整 epoch')
+    parser.add_argument('--eval_interval', type=int, default=1,
+                       help='周期评估间隔（默认每轮）')
+    parser.add_argument('--val_ratio', type=float, default=0.2,
+                       help='训练集内部按时间切给 validation 的比例')
+    parser.add_argument('--legacy_behavior', action='store_true',
+                       help='复现旧行为：迁移改 test，且各算法共享同一个 loader')
     parser.add_argument('--data_mode', type=str, default='synthetic',
                        choices=['synthetic', 'sc2'],
                        help='数据模式: synthetic=合成数据, sc2=DARPA SC2真实数据')
@@ -706,12 +800,12 @@ def main():
     if args.scenario == 'A':
         num_rounds = 30
         migration_interval = 2
-        num_migrations = 2
+        num_migrations = 1
         results_dir = 'results/section_3_3_1/scenario_A'
     elif args.scenario == 'B':
         num_rounds = 30
         migration_interval = args.migration_interval
-        num_migrations = 2
+        num_migrations = 1
         results_dir = f'results/section_3_3_1/scenario_B_interval_{migration_interval}'
     elif args.scenario == 'C':
         num_rounds = 30
@@ -732,9 +826,10 @@ def main():
         print(f"  - SC2数据: {args.sc2_data_path}")
 
     # 设置随机种子（保证实验可复现）
-    SEED = 42
+    SEED = args.seed
     torch.manual_seed(SEED)
-    torch.cuda.manual_seed(SEED)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(SEED)
     import numpy as np
     import random
     np.random.seed(SEED)
@@ -757,6 +852,12 @@ def main():
         time_window=60,
         data_mode=args.data_mode,
         sc2_data_path=args.sc2_data_path if args.data_mode == 'sc2' else None,
+        model_name=args.model,
+        val_ratio=args.val_ratio,
+        max_batches_per_client=args.max_batches,
+        eval_interval=args.eval_interval,
+        legacy_behavior=args.legacy_behavior,
+        seed=SEED,
     )
 
     # 设置迁移参数

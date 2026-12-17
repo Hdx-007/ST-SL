@@ -33,8 +33,11 @@ class SwarmLearning(BaseAlgorithm):
     """
 
     def __init__(self, model_class, model_config, device='cpu',
-                 learning_rate=0.01, local_epochs=5, enable_leader=True):
-        super().__init__(model_class, model_config, device, learning_rate, local_epochs)
+                 learning_rate=0.01, local_epochs=5, enable_leader=True,
+                 max_batches_per_client=None, eval_interval=1):
+        super().__init__(model_class, model_config, device, learning_rate, local_epochs,
+                         max_batches_per_client=max_batches_per_client,
+                         eval_interval=eval_interval)
         # 每个客户端维护自己的模型
         self.client_models = {}
 
@@ -53,7 +56,8 @@ class SwarmLearning(BaseAlgorithm):
         self.migrated_clients = set()
 
     def enable_migration_simulation(self, data_loader, data_generator, client_community,
-                                    migration_interval=2, num_migrations=2):
+                                    migration_interval=2, num_migrations=2,
+                                    legacy_migration=False):
         """
         启用迁移模拟
 
@@ -71,6 +75,7 @@ class SwarmLearning(BaseAlgorithm):
         self.migration_interval = migration_interval
         self.num_migrations = num_migrations
         self.migrated_clients = set()
+        self.legacy_migration = legacy_migration
         print(f"SL Migration simulation enabled: interval={migration_interval}, num_migrations={num_migrations}")
 
     def simulate_migration(self, round_num):
@@ -94,11 +99,20 @@ class SwarmLearning(BaseAlgorithm):
                 self.migrated_clients.discard(cid)
             available_clients.extend(reset_clients)
 
-        # 随机选择迁移客户端
-        if len(available_clients) >= self.num_migrations:
-            migrants = random.sample(available_clients, self.num_migrations)
-        else:
-            migrants = available_clients
+        # 每方向选择 num_migrations 个客户端（A->B 与 B->A 各一组）
+        migrants = []
+        for comm in ('A', 'B'):
+            candidates = [cid for cid in available_clients
+                          if self.client_community.get(cid) == comm]
+            if len(candidates) < self.num_migrations:
+                reset = [cid for cid in self.migrated_clients
+                         if self.client_community.get(cid) == comm][:self.num_migrations]
+                for cid in reset:
+                    self.migrated_clients.discard(cid)
+                    if cid not in candidates:
+                        candidates.append(cid)
+            if candidates:
+                migrants.extend(random.sample(candidates, min(self.num_migrations, len(candidates))))
 
         # 执行迁移
         for client_id in migrants:
@@ -113,14 +127,15 @@ class SwarmLearning(BaseAlgorithm):
                 new_feature_type, sequence_length=10000, feature_variant=1
             )
 
-            # 划分训练/测试集
+            # 划分训练/验证/测试集：test 默认保持原始片段
             num_train = int(len(new_sequence) * 0.8)
-            train_seq = new_sequence[:num_train]
-            test_seq = new_sequence[num_train:]
-
-            # 更新数据加载器
-            self.migration_data_loader.update_train_data(client_id, train_seq)
-            self.migration_data_loader.update_test_data(client_id, test_seq)
+            num_fit = int(num_train * 0.8)
+            self.migration_data_loader.update_train_data(client_id, new_sequence[:num_fit])
+            self.migration_data_loader.update_val_data(client_id, new_sequence[num_fit:num_train])
+            if self.legacy_migration:
+                self.migration_data_loader.update_test_data(
+                    client_id, new_sequence[num_train:]
+                )
 
         print(f"  SL Migration: Round {round_num}, {len(migrants)} clients migrated: {migrants}")
 
@@ -361,7 +376,7 @@ class SwarmLearning(BaseAlgorithm):
         for round_idx in range(1, num_rounds + 1):
             metrics = self.train_round(data_loader)
 
-            if round_idx % eval_interval == 0:
+            if round_idx % eval_interval == 0 or round_idx == num_rounds:
                 history['rounds'].append(round_idx)
                 history['accuracy'].append(metrics['global_accuracy'])
                 history['f1'].append(metrics['global_f1'])
@@ -369,6 +384,10 @@ class SwarmLearning(BaseAlgorithm):
 
                 print(f"Round {round_idx}: Acc={metrics['global_accuracy']:.4f}, "
                       f"F1={metrics['global_f1']:.4f}, Loss={metrics['avg_local_loss']:.4f}")
+
+            if self.check_convergence(metrics['global_f1'], round_idx):
+                print(f"Converged at round {round_idx} (F1={metrics['global_f1']:.4f})")
+                break
 
         return history
 

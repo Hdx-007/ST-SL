@@ -62,57 +62,46 @@ stsl_experiment/
 └── README.md                # This file
 ```
 
-## 🔬 Experimental Results
+## 🔬 Experimental Protocol (team-approved)
 
-### Section 3.3.1: Cross-Region Generalization (DARPA SC2 Dataset)
+- **Data split**: each client's train split is cut chronologically, the last **20% becomes validation**. Model selection, SL leader election and all `best_*` metrics use validation; **test is evaluated once at the end**.
+- **Seeds**: `42 / 43 / 44`, each seed runs in its own process with its own data snapshot; results are reported as **mean ± std** (`run_experiments.py`).
+- **Migration**: every 2 rounds, **1 client per direction** (A→B and B→A); A→B uses Community B statistics, B→A uses Community A statistics. Test features are not rewritten.
+- **Convergence**: stop when validation F1 ≥ 0.5 for 5 consecutive rounds with variance < 0.01; maximum 30 rounds. The stopping round is recorded as `convergence_round`.
+- **Model**: the target is the unified `CNN2D`, but the sandbox CPU feasibility test measured ~13.5 ms/batch for `CNN2D` (2.11 MB, 553k params) vs ~7.1 ms/batch for `CNN2DSmall` (1.19 MB, 312k params). With full epochs, 50 clients, 30 rounds, 5 algorithms and 3 seeds, `CNN2D` needs ~35.5 h (main only) versus ~18.2 h for `CNN2DSmall`. The default is therefore **`CNN2DSmall`** for the CPU run; switch to `--model CNN2D` on a GPU or when longer CPU time is acceptable. This default is a practical fallback, not a change to the paper's model choice.
+- **Local training**: full epoch by default; `--max_batches` sets an optional per-client batch cap.
+- **Communication cost**: `2n` (FL), `n(n+1)` (SL), `4n` (HFL), `m(n+2)+2` (ST-SL, paper Section 3.3.1), multiplied by the **actual model size in bytes**. `m` is the number of inter-layer representatives, taken as the number of root branches (3 by default, configurable). CTME messages are not counted separately.
 
-> **Model Note**: Section 3.3.1 uses `CNN2DSmall` (dropout=0.3) for cross-region experiments, while Section 3.3.2 uses `CNN2D` (dropout=0.5) for cross-period experiments. The two sections target different experimental designs, so the model configurations are intentionally different.
+`--legacy_behavior` restores the old semantics (migration also rewrites test, algorithms/variants share one mutable loader, model `CNN2DSmall`) for reproducing the historical numbers below.
 
-**Configuration:**
+**Ablation switch semantics:** `ST-SL (Full)` runs with CTME **enabled**; the main Section 3.3.1 table runs ST-SL with CTME **disabled** (`enable_ctme=False`). `w/o Migration Handling` still performs the migration event (data and community are updated); only the exclusion/rebuild handling is removed. Do not compare the ablation Full number with the main ST-SL number directly.
 
-- Clients: 50 (25 in Community A, 25 in Community B)
-- Rounds: 30
-- Local Epochs: 2
-- Time Window: 60 seconds (predict next 1 second)
-- Migration: 2 clients every 2 rounds
-- Random Seed: 42
+### Historical results (legacy semantics, not comparable with the protocol above)
 
-> **Note**: Results may vary slightly across different hardware (CPU vs. GPU) and PyTorch versions due to floating-point arithmetic and non-deterministic CUDA operations. The conclusions remain consistent.
+> **Model Note**: the historical Section 3.3.1 run used `CNN2DSmall` (dropout=0.3), a single seed (42), test-set rewriting during migration, and a shared loader between algorithms. Do not mix these numbers with the new protocol.
 
-> **CTME Note for Section 3.3.1**: CTME is a *cross-cycle adjustment mechanism* designed for multi-cycle, long-term operation where accumulated historical performance enables reliable model-group selection. In the 30-round single-cycle cross-region setup there is insufficient history, so CTME is **disabled** in Section 3.3.1 by setting `enable_ctme=False`. Its effectiveness is evaluated in the cross-period experiment (Section 3.3.2).
+**Legacy configuration:** 50 clients (25/25), 30 rounds, 2 local epochs, 60-frame window, 2 clients migrated every 2 rounds, seed 42.
 
-**Results:**
+**Historical main results:**
 
-| Algorithm   | Accuracy   | F1 Score   | Communication Cost (GB) |
-| ----------- | ---------- | ---------- | ----------------------- |
-| **ST-SL**   | **0.8070** | **0.7733** | 7.03                    |
-| FL (FedAvg) | 0.7599     | 0.7254     | 2.93                    |
-| HFL         | 0.7594     | 0.7273     | 5.86                    |
-| CNN2D       | 0.7202     | 0.6516     | 0.00                    |
-| SL (Swarm)  | 0.6445     | 0.5479     | 74.71                   |
+| Algorithm   | Accuracy   | F1 Score   | Communication Cost (GB, old formula) |
+| ----------- | ---------- | ---------- | ------------------------------------ |
+| **ST-SL**   | **0.8070** | **0.7733** | 7.03                                 |
+| FL (FedAvg) | 0.7599     | 0.7254     | 2.93                                 |
+| HFL         | 0.7594     | 0.7273     | 5.86                                 |
+| CNN2D       | 0.7202     | 0.6516     | 0.00                                 |
+| SL (Swarm)  | 0.6445     | 0.5479     | 74.71                                |
 
-**Key Findings:**
+**Historical ablation (test-set numbers, contaminated by run order):**
 
-- ✅ ST-SL achieves the highest accuracy (0.8070)
-- ✅ FL accuracy is lower than ST-SL (real data resolves FL's non-degradation issue)
-- ✅ SL has highest communication cost but lowest accuracy
-- ✅ CNN2D independent training baseline is lowest
+| Variant                | Accuracy | Note                                                    |
+| ---------------------- | -------- | ------------------------------------------------------- |
+| ST-SL (Full)           | 0.6897   | CTME actually enabled despite `enable_ctme=False`        |
+| w/o CTME               | 0.7729   | ran after Full on already-migrated data                  |
+| w/o Dynamic Tree       | 0.6445   | degenerates to flat weighted averaging (same as SL)      |
+| w/o Migration Handling | 0.7046   | migration still rewrote data; only exclusion was removed |
 
-### Ablation Study Results
-
-| Variant                | Accuracy | Δ Accuracy | Component Contribution                |
-| ---------------------- | -------- | ---------- | ------------------------------------- |
-| ST-SL (Full)           | 0.6897   | —          | Baseline                              |
-| w/o CTME               | 0.7729   | +0.0832    | CTME effect (negative in this config) |
-| w/o Dynamic Tree       | 0.6445   | +0.0452    | **Tree is critical (+4.52%)**         |
-| w/o Migration Handling | 0.7046   | -0.0149    | Migration handling (-1.49%)           |
-
-**Key Insights:**
-
-- **Dynamic Tree** is the most critical component (+4.52% accuracy)
-- **CTME** shows negative contribution in the single-cycle cross-region scenario because its model-group selection mechanism is designed for multi-cycle, long-term operation. In a short 30-round cross-region experiment there is insufficient historical information for CTME to reliably select the best model group; its overhead therefore outweighs its benefit. Its true value is demonstrated in the cross-period experiment (Section 3.3.2).
-  > **CTME Note:** CTME is a _cross-cycle adjustment mechanism_. It dynamically selects the most suitable model from maintained model groups based on accumulated historical performance over long cycles. In the current single-cycle cross-region setup, the available history is too short for reliable selection, so the component appears neutral or slightly negative. This is consistent with the paper's design; CTME's effectiveness will be shown in the cross-period (Section 3.3.2) experiment.
-- **Migration Handling** shows modest effect in this configuration
+These historical numbers must not be used as evidence for component contributions until they are regenerated under the protocol above.
 
 ## 🚀 Quick Start
 
@@ -127,12 +116,55 @@ cd ST-SL
 pip install -r requirements.txt
 ```
 
-### Run Section 3.3.1 Experiment (SC2 Dataset)
-
-Before running, download the SC2 Scrimmage 4 dataset from the sources below and provide the path to `scrimmage4_link_dataset.pickle` via `--sc2_data_path`.
+### Run the full protocol (3 seeds, main + ablation)
 
 ```bash
-python main.py --experiment 3.3.1 --data sc2 --sc2_data_path /path/to/scrimmage4_link_dataset.pickle
+python run_experiments.py \
+  --data sc2 \
+  --sc2_data_path /path/to/scrimmage4_link_dataset.pickle \
+  --seeds 42 43 44 \
+  --model CNN2DSmall \
+  --out_dir results/team_run
+```
+
+This spawns one subprocess per seed, runs the 5 algorithms and the 4 ablation variants, and writes `results/team_run/seed_<seed>/{main,ablation}.json` plus `summary.csv` / `summary.json` with mean ± std.
+
+Or, once the pickle is available:
+
+```bash
+./run_sc2_experiments.sh /path/to/scrimmage4_link_dataset.pickle CNN2DSmall results/team_run
+```
+
+Run a single seed:
+
+```bash
+python -m experiments.run_seed --seed 42 --data sc2 \
+  --sc2_data_path /path/to/scrimmage4_link_dataset.pickle \
+  --out_dir results/team_run
+```
+
+Run the main experiment directly:
+
+```bash
+python main.py --experiment 3.3.1 --data sc2 \
+  --sc2_data_path /path/to/scrimmage4_link_dataset.pickle \
+  --seed 42 --model CNN2DSmall
+```
+
+Run the ablation directly:
+
+```bash
+python -m experiments.ablation_study_sc2 \
+  --sc2_data_path /path/to/scrimmage4_link_dataset.pickle \
+  --seed 42 --model CNN2DSmall
+```
+
+To reproduce the historical tables:
+
+```bash
+python run_experiments.py --data sc2 \
+  --sc2_data_path /path/to/scrimmage4_link_dataset.pickle \
+  --legacy_behavior --model CNN2DSmall
 ```
 
 By default, the code runs with synthetic data:
